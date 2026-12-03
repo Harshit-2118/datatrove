@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import os
 import re
 from abc import ABC, abstractmethod
@@ -183,14 +184,23 @@ class StanzaTokenizer(WordTokenizer):
     def tokenizer(self):
         if self._tokenizer is None:
             import stanza
-            from stanza.pipeline.core import DownloadMethod
+            from huggingface_hub import cached_assets_path
+            from huggingface_hub.utils import WeakFileLock
+            from stanza.pipeline.core import DEFAULT_MODEL_DIR, DownloadMethod
 
-            self._tokenizer = stanza.Pipeline(
-                self.language,
-                processors="tokenize",
-                download_method=DownloadMethod.REUSE_RESOURCES,
-                **self.stanza_kwargs,
-            )
+            model_dir = self.stanza_kwargs.get("dir", DEFAULT_MODEL_DIR)
+            if model_dir == DEFAULT_MODEL_DIR and self.stanza_kwargs.get("model_dir") is not None:
+                model_dir = self.stanza_kwargs["model_dir"]
+            cache_key = hashlib.sha256(os.fsencode(os.path.realpath(model_dir))).hexdigest()
+            lock_dir = cached_assets_path(library_name="datatrove", namespace="tokenizers", subfolder="stanza")
+            # Languages share resources.json, so lock the model directory rather than the language.
+            with WeakFileLock(lock_dir / f"{cache_key}.lock"):
+                self._tokenizer = stanza.Pipeline(
+                    self.language,
+                    processors="tokenize",
+                    download_method=DownloadMethod.REUSE_RESOURCES,
+                    **self.stanza_kwargs,
+                )
 
         return self._tokenizer
 
