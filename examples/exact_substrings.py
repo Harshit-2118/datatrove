@@ -29,7 +29,13 @@ to run stage 1,2 call run_stage_1_2, after you have followed deduplicate-text-da
 can call stage 3 with run_stage_3.
 
 N.B
-The steps
+Stages 1 and 3 infer the token width from the tokenizer vocabulary: two bytes up to 65,536 entries,
+four bytes above that. Use the same tokenizer for both stages. The external deduplicator works in bytes,
+so a threshold of N tokens corresponds to N * token_size bytes.
+
+For large vocabularies, regenerate stage 1 and stage 2 files and the external duplicate ranges when
+upgrading from the previous uint16-only implementation. Small-vocabulary intermediate files keep the
+same format.
 
 """
 

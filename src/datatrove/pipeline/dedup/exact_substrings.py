@@ -15,7 +15,7 @@ TLDR
 """
 
 import struct
-from typing import BinaryIO, Generator
+from typing import TYPE_CHECKING, BinaryIO, Generator
 
 import numpy as np
 
@@ -29,12 +29,17 @@ from ...utils.typeshelper import Languages
 from ...utils.word_tokenizers import load_word_tokenizer
 
 
+if TYPE_CHECKING:
+    from tokenizers import Tokenizer
+
+
 SEPARATOR_BYTES = 12
 
 
-def prepare_doc(tokenizer, doc: str, rank: int, doc_id: int):
+def prepare_doc(tokenizer: "Tokenizer", doc: str, rank: int, doc_id: int, token_size: int = 2) -> bytes:
+    """Encode a document with its separator and the selected token width."""
     tokens = tokenizer.encode(doc).ids
-    tokens = np.fromiter(tokens, dtype=np.uint16, count=len(tokens))
+    tokens = np.fromiter(tokens, dtype=np.uint32 if token_size == 4 else np.uint16, count=len(tokens))
     b_doc = b"\xff\xff" + struct.pack("<I", doc_id) + b"\xff\xff" + struct.pack("<I", rank) + tokens.tobytes()
     return b_doc
 
@@ -47,6 +52,9 @@ class ESDatasetToSequence(PipelineStepWithTokenizer):
     Args:
         output_folder: folder where sequences are saved
         tokenizer_name_or_path: name or path of tokenizer as in HF tokenizers.
+
+    Token IDs use two bytes for vocabularies of at most 65,536 entries and four bytes for larger vocabularies.
+    Use the same tokenizer in stage 3, and scale the external deduplicator's byte-length threshold accordingly.
     """
 
     type = "🫂 - DEDUP"
@@ -72,7 +80,9 @@ class ESDatasetToSequence(PipelineStepWithTokenizer):
             i = -1
             for i, doc in enumerate(data):
                 with self.stats.time_stats:
-                    b_doc = prepare_doc(tokenizer=self.tokenizer, doc=doc.text, rank=rank, doc_id=i)
+                    b_doc = prepare_doc(
+                        tokenizer=self.tokenizer, doc=doc.text, rank=rank, doc_id=i, token_size=self.token_size
+                    )
                     doc_lens.append(len(b_doc))
                     f_sequence.write(b_doc)
 
@@ -129,9 +139,10 @@ class ESMergeSequences(PipelineStep):
                     f_bytes.write(np.array([bytes_per_sequence], np.uint32).tobytes())
 
 
-def read_bytes(x):
+def read_bytes(x: bytes, token_size: int = 2) -> list[int]:
+    """Read token IDs after a document separator using the writer's token width."""
     # 4 bytes for rank + 4 bytes for  2 * b"\xff\xff" + 4 bytes for doc_id
-    return np.frombuffer(x[SEPARATOR_BYTES:], dtype=np.uint16).tolist()
+    return np.frombuffer(x[SEPARATOR_BYTES:], dtype=np.uint32 if token_size == 4 else np.uint16).tolist()
 
 
 def sequence_reader(file: BinaryIO, size_file: BinaryIO) -> Generator[list, None, None]:
@@ -222,7 +233,7 @@ class ESRangeRemover(PipelineStepWithTokenizer):
         self.get_bytearange(self.sequence_folder.open(byte_range_file, "rt"))
         return sequence_file, docs_sizes_file
 
-    def normalize_range(self, a, b, bytes_len):
+    def normalize_range(self, a: int, b: int, bytes_len: int) -> tuple[int, int]:
         a, b = a - self.bytes_counter, b - self.bytes_counter
         a = max(SEPARATOR_BYTES, a)
         b = min(bytes_len, b)
@@ -230,10 +241,8 @@ class ESRangeRemover(PipelineStepWithTokenizer):
             f"{SEPARATOR_BYTES=} < {a=} < {b=} < {bytes_len=} is NOT satisfied"
         )
 
-        if b % 2 == 1:
-            b -= 1
-        if a % 2 == 1:
-            a += 1
+        b -= b % self.token_size
+        a += (self.token_size - a % self.token_size) % self.token_size
         b = max(a, b)
 
         return a, b
@@ -294,7 +303,11 @@ class ESRangeRemover(PipelineStepWithTokenizer):
         duplicates_ranges = self.get_duplicate_range(n_bytes)
         duplicates = []
         for byte_a, byte_b in duplicates_ranges:
-            dup_sentence = self.tokenizer.decode(np.frombuffer(bytes_content[byte_a:byte_b], dtype=np.uint16).tolist())
+            dup_sentence = self.tokenizer.decode(
+                np.frombuffer(
+                    bytes_content[byte_a:byte_b], dtype=np.uint32 if self.token_size == 4 else np.uint16
+                ).tolist()
+            )
             duplicates.append(dup_sentence)
 
         if duplicates:
@@ -327,9 +340,9 @@ class ESRangeRemover(PipelineStepWithTokenizer):
         ):
             with self.stats.time_stats:
                 # We check that the two generators are synced, meaning the docs sizes bytes are correct.
-                assert doc.text == self.tokenizer.decode(read_bytes(doc_content), skip_special_tokens=False), (
-                    f"{doc.text}\n\n{self.tokenizer.decode(read_bytes(doc_content))}"
-                )
+                assert doc.text == self.tokenizer.decode(
+                    read_bytes(doc_content, token_size=self.token_size), skip_special_tokens=False
+                ), f"{doc.text}\n\n{self.tokenizer.decode(read_bytes(doc_content, token_size=self.token_size))}"
                 to_yield = self.remove_duplicate(doc, doc_content)
             if to_yield:
                 self.update_doc_stats(doc)
